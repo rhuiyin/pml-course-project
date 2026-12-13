@@ -1,0 +1,216 @@
+---
+title: "Predicting Exercise Quality from Wearable Sensor Data"
+subtitle: "Practical Machine Learning – Course Project"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 8, fig.height = 4.5)
+```
+
+## Executive summary
+
+Six participants performed unilateral dumbbell biceps curls in five ways: correctly (class **A**) and with four common mistakes (classes **B–E**). Sensors on the belt, arm, forearm and dumbbell recorded the movements. The goal is to predict the class of a repetition from the sensor readings.
+
+After removing near-empty summary columns and bookkeeping variables (row index, user name, timestamps, window counters), 52 raw sensor features remain. I compared a single classification tree with a random forest, both tuned by **5-fold cross-validation** on 70% of the training data. The random forest was far better (99.2% cross-validated accuracy against 69% for the tree). On the untouched 30% hold-out set it reached **99.6% accuracy**, so I expect an **out-of-sample error of about 0.4%, and comfortably under 1%**. The final model was used to predict the 20 test cases.
+
+## 1. Data
+
+The data come from the Weight Lifting Exercise dataset of Velloso et al. (2013), with thanks to the authors for making it available ([source](http://web.archive.org/web/20161224072740/http:/groupware.les.inf.puc-rio.br/har)).
+
+```{r libs}
+library(caret)
+library(randomForest)
+library(rpart)
+library(ggplot2)
+set.seed(20261213)
+```
+
+```{r load}
+train_url <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv"
+test_url  <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv"
+dir.create("data", showWarnings = FALSE)
+if (!file.exists("data/pml-training.csv")) download.file(train_url, "data/pml-training.csv")
+if (!file.exists("data/pml-testing.csv"))  download.file(test_url,  "data/pml-testing.csv")
+
+# Blank strings and Excel-style division errors are treated as missing
+na_codes <- c("NA", "", "#DIV/0!")
+training <- read.csv("data/pml-training.csv", na.strings = na_codes)
+testing  <- read.csv("data/pml-testing.csv",  na.strings = na_codes)
+dim(training); dim(testing)
+```
+
+```{r classes}
+table(training$classe)
+```
+
+The five classes are reasonably balanced; class A (correct execution) is the most common, at about 28% of rows.
+
+## 2. Cleaning and feature selection
+
+Three decisions shape the feature set.
+
+1. **Drop the window-summary columns.** 100 columns (kurtosis, skewness, max, min, amplitude, variance, average and standard deviation) are only filled in on rows where `new_window == "yes"`, which are about 2% of the training data and none of the test cases. They cannot be used to predict the test set.
+2. **Drop bookkeeping columns.** The row index `X`, `user_name`, the three timestamp columns, `new_window` and `num_window` describe *when and by whom* a record was taken, not *how* the movement looked. Because the data were recorded in order, class by class, `X` and the timestamps line up almost perfectly with `classe`: a model could score near 100% by learning the recording order, and that would not carry over to new data. I remove them so the model learns from the sensor signals only.
+3. **Check for near-zero variance** among the remaining predictors.
+
+```{r clean}
+na_share <- colMeans(is.na(training))
+table(round(na_share, 2))          # columns are either complete or ~98% empty
+
+keep <- names(na_share)[na_share < 0.9]
+keep <- setdiff(keep, c("X", "user_name", "raw_timestamp_part_1", "raw_timestamp_part_2",
+                        "cvtd_timestamp", "new_window", "num_window"))
+train_clean <- training[, keep]
+train_clean$classe <- factor(train_clean$classe)
+
+nzv <- nearZeroVar(train_clean, saveMetrics = TRUE)
+sum(nzv$nzv)                       # no near-zero-variance predictors left
+ncol(train_clean) - 1              # number of predictors
+```
+
+That leaves **`r ncol(train_clean) - 1` predictors**: for each of the four sensors, roll, pitch, yaw and total acceleration, plus x/y/z readings from the gyroscope, accelerometer and magnetometer (13 × 4 = 52). There are no missing values among them, so no imputation is needed.
+
+## 3. Validation strategy
+
+I use two layers of resampling:
+
+* **Hold-out split (70/30).** The labelled data are split, stratified by `classe`, into a training set (70%) and a validation set (30%). The validation set is used **once**, at the end, to estimate out-of-sample error for the chosen model. It is never used for tuning or model choice.
+* **5-fold cross-validation** inside the 70% training set, used to tune each model and to compare the candidate models. Five folds is a good trade-off here: with ~13,700 training rows each fold still has ~11,000 rows to learn from, and it costs half the compute of 10-fold.
+
+```{r split}
+in_train  <- createDataPartition(train_clean$classe, p = 0.7, list = FALSE)
+train_set <- train_clean[in_train, ]
+valid_set <- train_clean[-in_train, ]
+c(train = nrow(train_set), validation = nrow(valid_set))
+
+cv_ctrl <- trainControl(method = "cv", number = 5)
+```
+
+## 4. Models
+
+### 4.1 Baseline: classification tree
+
+A single tree is fast and interpretable, so it is a useful baseline. The complexity parameter `cp` is tuned by cross-validation.
+
+```{r tree}
+fit_tree <- train(classe ~ ., data = train_set, method = "rpart",
+                  trControl = cv_ctrl, tuneLength = 10)
+fit_tree$bestTune
+max(fit_tree$results$Accuracy)
+```
+
+Even at its best setting, the tree gets only about `r round(100 * max(fit_tree$results$Accuracy))`% cross-validated accuracy. The classes differ in subtle, interacting combinations of sensor readings that a single set of axis-aligned splits captures poorly.
+
+### 4.2 Random forest
+
+A random forest averages many de-correlated trees, which handles non-linear interactions among the 52 correlated sensor signals well. It needs no scaling and is robust to outliers. I tune `mtry` (the number of predictors tried at each split) over three values, with 200 trees per forest. The out-of-bag error levels off well before 200 trees (see Figure 2), so more trees would add run time without adding accuracy.
+
+```{r rf, cache=TRUE}
+rf_grid <- expand.grid(mtry = c(7, 14, 27))
+fit_rf  <- train(classe ~ ., data = train_set, method = "rf",
+                 trControl = cv_ctrl, tuneGrid = rf_grid,
+                 ntree = 200, importance = TRUE)
+fit_rf$results[, c("mtry", "Accuracy", "Kappa")]
+```
+
+```{r fig-mtry, fig.height=3.5, fig.cap="Figure 1. Random forest: 5-fold cross-validated accuracy by mtry."}
+ggplot(fit_rf$results, aes(mtry, Accuracy)) +
+  geom_line(colour = "#2c7fb8") + geom_point(size = 3, colour = "#2c7fb8") +
+  geom_errorbar(aes(ymin = Accuracy - AccuracySD, ymax = Accuracy + AccuracySD), width = 1,
+                colour = "#2c7fb8") +
+  labs(x = "mtry (predictors tried at each split)", y = "CV accuracy") +
+  theme_minimal(base_size = 12)
+```
+
+Cross-validated accuracy is very high at every setting. The best is **mtry = `r fit_rf$bestTune$mtry`**, with accuracy `r sprintf("%.4f", max(fit_rf$results$Accuracy))`.
+
+```{r fig-oob, fig.height=3.5, fig.cap="Figure 2. Out-of-bag error of the final forest as trees are added."}
+oob <- data.frame(trees = seq_len(nrow(fit_rf$finalModel$err.rate)),
+                  error = fit_rf$finalModel$err.rate[, "OOB"])
+ggplot(oob, aes(trees, error)) + geom_line(colour = "#2c7fb8") +
+  labs(x = "Number of trees", y = "OOB error rate") +
+  theme_minimal(base_size = 12)
+```
+
+### 4.3 Model comparison
+
+```{r compare}
+cv_compare <- data.frame(
+  model       = c("Classification tree", "Random forest"),
+  cv_accuracy = c(max(fit_tree$results$Accuracy), max(fit_rf$results$Accuracy)))
+cv_compare$cv_error <- 1 - cv_compare$cv_accuracy
+cv_compare
+```
+
+The random forest's cross-validated error is more than an order of magnitude lower than the tree's, so it is the model I carry forward. A boosted model would probably score about the same. With the forest already close to the ceiling, the extra tuning and compute would buy very little.
+
+## 5. Expected out-of-sample error
+
+The cross-validation results were used to pick `mtry` and to choose between models, so they are not a fully independent estimate. The cleaner estimate comes from the 30% validation set, which played no part in any decision.
+
+```{r validate}
+pred_valid <- predict(fit_rf, valid_set)
+cm <- confusionMatrix(pred_valid, valid_set$classe)
+cm$table
+round(cm$overall[c("Accuracy", "AccuracyLower", "AccuracyUpper", "Kappa")], 4)
+oos_error <- 1 - unname(cm$overall["Accuracy"])
+```
+
+On `r format(nrow(valid_set), big.mark = ",")` hold-out rows, the random forest reaches an accuracy of **`r sprintf("%.2f%%", 100 * cm$overall["Accuracy"])`** (95% CI `r sprintf("%.2f%%", 100 * cm$overall["AccuracyLower"])`–`r sprintf("%.2f%%", 100 * cm$overall["AccuracyUpper"])`). The **expected out-of-sample error is therefore about `r sprintf("%.2f%%", 100 * oos_error)`**. Two other estimates agree: the cross-validated error was `r sprintf("%.2f%%", 100 * cv_compare$cv_error[2])` and the final forest's out-of-bag error is `r sprintf("%.2f%%", 100 * tail(oob$error, 1))`. (CV models are trained on only 80% of the training set, which may partly explain why CV error is slightly higher.) Taken together, I expect the error on new data to be **about 0.4–0.8%, and under 1%**.
+
+With an error rate this low, the chance that all 20 test cases are classified correctly is roughly (1 − `r sprintf("%.4f", oos_error)`)^20 ≈ **`r sprintf("%.1f%%", 100 * (1 - oos_error)^20)`**.
+
+One caveat: the validation rows come from the same six participants as the training rows. The estimate therefore applies to new repetitions by *these* people, which is exactly the setting of the 20 test cases. Error on a completely new person would likely be higher, because movement styles differ between people.
+
+## 6. Which signals matter?
+
+```{r fig-imp, fig.height=5, fig.cap="Figure 3. The 15 most important predictors (mean decrease in accuracy, scaled to 100)."}
+imp <- varImp(fit_rf)$importance
+imp <- data.frame(variable = rownames(imp), importance = rowMeans(imp))
+imp <- head(imp[order(-imp$importance), ], 15)
+ggplot(imp, aes(reorder(variable, importance), importance)) +
+  geom_col(fill = "#2c7fb8") + coord_flip() +
+  labs(x = NULL, y = "Relative importance") +
+  theme_minimal(base_size = 12)
+```
+
+Belt orientation (`roll_belt`, `yaw_belt`, `pitch_belt`) and the dumbbell's magnetometer and orientation readings rank highest. This makes physical sense: two of the mistake classes are about the hips (class E, throwing the hips forward) and how far the dumbbell travels (classes C and D, lifting or lowering only halfway). Both show up directly in the belt and dumbbell sensors.
+
+## 7. Predictions for the 20 test cases
+
+The test set gets exactly the same column selection as the training data before prediction.
+
+```{r predict-test}
+test_clean <- testing[, setdiff(keep, "classe")]
+test_pred  <- predict(fit_rf, test_clean)
+answers <- data.frame(problem_id = testing$problem_id, prediction = test_pred)
+write.csv(answers, "test_predictions.csv", row.names = FALSE)
+t(answers)
+```
+
+## 8. Summary of choices
+
+| Decision | Choice | Reason |
+|---|---|---|
+| Features | 52 raw sensor readings | Summary columns are empty in the test set; IDs and timestamps leak the recording order |
+| Validation | 70/30 hold-out + 5-fold CV | CV for tuning and model choice; an untouched hold-out for an honest error estimate |
+| Model | Random forest (200 trees, mtry tuned) | Captures non-linear sensor interactions; far better than a single tree |
+| Expected error | ≈ `r sprintf("%.2f%%", 100 * oos_error)` (under 1%) | Hold-out estimate, consistent with CV and OOB error |
+
+## Reference
+
+Velloso, E.; Bulling, A.; Gellersen, H.; Ugulino, W.; Fuks, H. *Qualitative Activity Recognition of Weight Lifting Exercises.* Proceedings of the 4th Augmented Human International Conference (AH '13). Stuttgart, Germany: ACM SIGCHI, 2013.
+
+```{r session, echo=FALSE}
+cat("R", R.version$major, ".", R.version$minor, " | caret ", as.character(packageVersion("caret")),
+    " | randomForest ", as.character(packageVersion("randomForest")), sep = "")
+```
